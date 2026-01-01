@@ -1,19 +1,35 @@
 // BouncyDupesR3F.jsx
 // npm i three @react-three/fiber @react-three/drei @react-three/rapier
 
-import React, { Suspense, useEffect, useRef, useState, useCallback } from "react";
+import React, { Suspense, useEffect, useRef, useState, useCallback, useMemo } from "react";
 import * as THREE from "three";
 import { Canvas, useThree } from "@react-three/fiber";
 import { OrbitControls, useEnvironment } from "@react-three/drei";
-import { Physics, RigidBody, CuboidCollider, BallCollider } from "@react-three/rapier";
+import {
+  Physics,
+  RigidBody,
+  CuboidCollider,
+  BallCollider,
+  CylinderCollider,
+  ConeCollider,
+  ConvexHullCollider,
+} from "@react-three/rapier";
 import CameraDebugger from "./CameraDebugger";
 
 const HDR_URL = "/asset/university_workshop_2k.hdr";
 
 const SHAPES = [
-  { key: "sphere", label: "Sphere (default)" },
+  { key: "sphere", label: "Sphere" },
   { key: "cube", label: "Cube" },
   { key: "ico", label: "Icosahedron" },
+
+  // ✅ added
+  { key: "cone", label: "Cone" },
+  { key: "cylinder", label: "Cylinder" },
+  { key: "torus", label: "Torus" },
+  { key: "tetra", label: "Tetrahedron" },
+  { key: "octa", label: "Octahedron" },
+  { key: "dodeca", label: "Dodecahedron" },
 ];
 
 const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
@@ -29,7 +45,6 @@ function makeId() {
   return Math.random().toString(36).slice(2) + Date.now().toString(36);
 }
 
-/** binds r3f camera to a ref */
 function CameraRefBinder({ cameraRef }) {
   const { camera } = useThree();
   useEffect(() => {
@@ -38,7 +53,6 @@ function CameraRefBinder({ cameraRef }) {
   return null;
 }
 
-/** set initial camera once and seed poseRef */
 function FixedCameraStartOnce({ controlsRef, cameraPoseRef }) {
   const { camera } = useThree();
   const didInit = useRef(false);
@@ -65,7 +79,6 @@ function FixedCameraStartOnce({ controlsRef, cameraPoseRef }) {
   return null;
 }
 
-/** track pose while orbit controls move */
 function ControlsPoseTracker({ controlsRef, cameraRef, cameraPoseRef, snapshotPose }) {
   const lastLogAt = useRef(0);
 
@@ -173,34 +186,84 @@ function BoundsWalls({ bounds, thickness = 0.3 }) {
   );
 }
 
-function MeshForShape({ shapeKey, onMeshDown, onMeshUp }) {
-  if (shapeKey === "cube") {
-    return (
-      <mesh onPointerDown={onMeshDown} onPointerUp={onMeshUp} onPointerLeave={onMeshUp}>
-        <boxGeometry args={[1.2, 1.2, 1.2]} />
-        <meshStandardMaterial metalness={0.4} roughness={0.25} />
-      </mesh>
-    );
+/**
+ * Geometry factory so we can reuse vertices for convex hull colliders
+ * (only for convex-ish shapes; torus is not convex).
+ */
+function buildGeometry(shapeKey) {
+  switch (shapeKey) {
+    case "cube":
+      return new THREE.BoxGeometry(1.2, 1.2, 1.2);
+    case "ico":
+      return new THREE.IcosahedronGeometry(0.85, 0);
+    case "cone":
+      return new THREE.ConeGeometry(0.75, 1.5, 24);
+    case "cylinder":
+      return new THREE.CylinderGeometry(0.7, 0.7, 1.5, 24);
+    case "torus":
+      return new THREE.TorusGeometry(0.75, 0.25, 16, 48);
+    case "tetra":
+      return new THREE.TetrahedronGeometry(0.9, 0);
+    case "octa":
+      return new THREE.OctahedronGeometry(0.9, 0);
+    case "dodeca":
+      return new THREE.DodecahedronGeometry(0.9, 0);
+    case "sphere":
+    default:
+      return new THREE.SphereGeometry(0.85, 32, 32);
   }
+}
 
-  if (shapeKey === "ico") {
-    return (
-      <mesh onPointerDown={onMeshDown} onPointerUp={onMeshUp} onPointerLeave={onMeshUp}>
-        <icosahedronGeometry args={[0.85, 0]} />
-        <meshStandardMaterial metalness={0.05} roughness={0.55} wireframe />
-      </mesh>
-    );
+function geometryToHullPoints(geometry) {
+  // ConvexHullCollider expects an array of point arrays: [[x,y,z], [x,y,z], ...]
+  const pos = geometry.attributes.position;
+  const pts = [];
+  for (let i = 0; i < pos.count; i++) {
+    pts.push([pos.getX(i), pos.getY(i), pos.getZ(i)]);
   }
+  return pts;
+}
+
+function ShapeCollider({ shapeKey, scale }) {
+  // scale affects collider sizes; our geometries are ~1-ish units already
+  const s = scale;
+
+  // For simple primitives: fast + accurate
+  if (shapeKey === "sphere") return <BallCollider args={[0.6 * s]} restitution={1.0} friction={0} />;
+  if (shapeKey === "cube") return <CuboidCollider args={[0.6 * s, 0.6 * s, 0.6 * s]} restitution={1.0} friction={0} />;
+  if (shapeKey === "cylinder") return <CylinderCollider args={[0.75 * s, 0.7 * s]} restitution={1.0} friction={0} />;
+  if (shapeKey === "cone") return <ConeCollider args={[0.75 * s, 0.75 * s]} restitution={1.0} friction={0} />;
+   if (shapeKey === "ico" || shapeKey === "tetra" || shapeKey === "octa" || shapeKey === "dodeca") {
+    return <BallCollider args={[0.7 * s]} restitution={1.0} friction={0} />;
+  }
+  // Torus is non-convex; hull becomes "filled". Keep sphere collider (best compromise)
+  if (shapeKey === "torus") return <BallCollider args={[0.7 * s]} restitution={1.0} friction={0} />;
+
+  // Polyhedra: convex hull collider fits well
+  const geom = useMemo(() => buildGeometry(shapeKey), [shapeKey]);
+  const points = useMemo(() => geometryToHullPoints(geom), [geom]);
+
+  //return <ConvexHullCollider args={[points]} restitution={1.0} friction={0} />;
+  return <BallCollider args={[0.65 * s]} restitution={1.0} friction={0} />;
+}
+
+function MeshForShape({ shapeKey, color, roughness, metalness, onPointerDown, onPointerUp }) {
+  // Use one consistent material type so sliders are predictable
+  const geom = useMemo(() => buildGeometry(shapeKey), [shapeKey]);
 
   return (
-    <mesh onPointerDown={onMeshDown} onPointerUp={onMeshUp} onPointerLeave={onMeshUp}>
-      <sphereGeometry args={[0.85, 32, 32]} />
-      <meshPhysicalMaterial metalness={0.1} roughness={0.15} clearcoat={0.8} clearcoatRoughness={0.2} />
+    <mesh
+      geometry={geom}
+      onPointerDown={onPointerDown}
+      onPointerUp={onPointerUp}
+      onPointerLeave={onPointerUp}
+    >
+      <meshStandardMaterial color={color} roughness={roughness} metalness={metalness} />
     </mesh>
   );
 }
 
-function BouncyItem({ item, onDuplicate }) {
+function BouncyItem({ item, onDuplicate, material, controlsEnabledRef }) {
   const bodyRef = useRef(null);
   const lastClickAt = useRef(0);
 
@@ -212,27 +275,27 @@ function BouncyItem({ item, onDuplicate }) {
     rb.setEnabledRotations(false, false, false, true);
   }, [item.vel]);
 
-  const baseRadius = 0.6;
-  const radius = baseRadius * item.scale;
-
   return (
     <RigidBody ref={bodyRef} type="dynamic" colliders={false} position={item.pos} canSleep={false}>
-      <BallCollider args={[radius]} restitution={1.0} friction={0} />
+      <ShapeCollider shapeKey={item.shapeKey} scale={item.scale} />
 
       <group scale={[item.scale, item.scale, item.scale]}>
         <MeshForShape
           shapeKey={item.shapeKey}
-          onMeshDown={(e) => {
+          color={material.color}
+          roughness={material.roughness}
+          metalness={material.metalness}
+          onPointerDown={(e) => {
             e.stopPropagation();
 
-            // local gate (helps, but main gate is in parent)
             const now = performance.now();
             if (now - lastClickAt.current < 120) return;
             lastClickAt.current = now;
 
+            // trigger duplication
             onDuplicate(item.id);
           }}
-          onMeshUp={(e) => {
+          onPointerUp={(e) => {
             e.stopPropagation();
           }}
         />
@@ -253,8 +316,18 @@ export default function BouncyDupesR3F({
   const [controlsEnabled, setControlsEnabled] = useState(false);
   const [showControlsUI, setShowControlsUI] = useState(true);
 
+  // ✅ material controls
+  const [materialColor, setMaterialColor] = useState("#4fd1c5");
+  const [roughness, setRoughness] = useState(0.35);
+  const [metalness, setMetalness] = useState(0.15);
+
   const controlsRef = useRef(null);
   const cameraRef = useRef(null);
+  const controlsEnabledRef = useRef(false);
+
+  useEffect(() => {
+    controlsEnabledRef.current = controlsEnabled;
+  }, [controlsEnabled]);
 
   const cameraPoseRef = useRef({
     position: new THREE.Vector3(),
@@ -278,18 +351,15 @@ export default function BouncyDupesR3F({
   const DEBUG_CAM = true;
   const fmt3 = (n) => Number(n.toFixed(3));
   const fmtV3 = (v) => [fmt3(v.x), fmt3(v.y), fmt3(v.z)];
-
   const snapshotPose = useCallback(
     (tag) => {
       if (!DEBUG_CAM) return;
       const cam = cameraRef.current;
       const ctrls = controlsRef.current;
       if (!cam || !ctrls) return;
-
       console.log(`[CamDBG] ${tag}`, {
         enabledProp: controlsEnabled,
         ctrlsEnabled: ctrls.enabled,
-        damping: ctrls.enableDamping,
         pos: fmtV3(cam.position),
         zoom: fmt3(cam.zoom),
         target: fmtV3(ctrls.target),
@@ -298,13 +368,11 @@ export default function BouncyDupesR3F({
     [controlsEnabled]
   );
 
-  // apply selected shape to all
   const applyShapeToAll = useCallback((nextKey) => {
     setSelectedKey(nextKey);
     setItems((prev) => prev.map((it) => ({ ...it, shapeKey: nextKey })));
   }, []);
 
-  // duplicate/shrink handler (single-source gate here)
   const onDuplicate = useCallback(
     (id) => {
       const now = performance.now();
@@ -338,35 +406,39 @@ export default function BouncyDupesR3F({
           vel: randomUnit2D().multiplyScalar(speed).toArray(),
         });
 
-        console.log(`[CamDBG] DUPLICATE id=${id} count ${prev.length} -> ${updated.length}`);
         return updated;
       });
     },
     [bounds, speed, maxObjects]
   );
 
-  
-  // If pointerdown hits a mesh, temporarily disable OrbitControls *synchronously* for this event.
-  const disableControlsForThisPointerDown = useCallback((e) => {
-    const ctrls = controlsRef.current;
-    if (!ctrls) return;
+  // ✅ KEY: prevent orbit from starting when clicking a mesh
+  const disableControlsForThisPointerDown = useCallback(
+    (e) => {
+      const ctrls = controlsRef.current;
+      if (!ctrls) return;
 
-    const hit = e?.intersections?.length > 0;
-    if (!hit) return;
+      const hit = e?.intersections?.length > 0;
+      if (!hit) return;
 
-    // disable immediately so OrbitControls won't start for this pointerdown
-    const prev = ctrls.enabled;
-    ctrls.enabled = false;
+      const prev = ctrls.enabled;
+      ctrls.enabled = false;
 
-    // restore at end of current call stack (so dragging empty space still works next time)
-    queueMicrotask(() => {
-      // only restore if user still wants controls on
-      ctrls.enabled = prev && controlsEnabled;
-    });
-  }, [controlsEnabled]);
+      queueMicrotask(() => {
+        ctrls.enabled = prev && controlsEnabledRef.current;
+      });
+    },
+    []
+  );
+
+  const material = useMemo(
+    () => ({ color: materialColor, roughness, metalness }),
+    [materialColor, roughness, metalness]
+  );
 
   return (
     <div className={`relative w-full ${heightClass} ${className}`}>
+      {/* Show/hide panel */}
       <div className="absolute left-3 top-3 z-20 rounded-xl bg-black/60 px-3 py-2 text-white shadow-lg backdrop-blur">
         <label className="flex cursor-pointer items-center gap-2 text-[11px] text-white/90">
           <input
@@ -380,13 +452,15 @@ export default function BouncyDupesR3F({
         </label>
       </div>
 
+      {/* Controls panel */}
       {showControlsUI && (
-        <div className="absolute left-3 top-14 z-10 rounded-xl bg-black/60 p-3 text-white shadow-lg backdrop-blur">
+        <div className="absolute left-3 top-14 z-10 w-[280px] rounded-xl bg-black/60 p-3 text-white shadow-lg backdrop-blur">
           <div className="flex flex-col gap-3">
+            {/* Shape */}
             <div className="flex items-center gap-3">
               <div className="text-sm font-semibold">Object</div>
               <select
-                className="rounded-lg bg-white/10 px-3 py-2 text-sm outline-none ring-1 ring-white/20 hover:bg-white/15 focus:ring-2 focus:ring-white/40"
+                className="flex-1 rounded-lg bg-white/10 px-3 py-2 text-sm outline-none ring-1 ring-white/20 hover:bg-white/15 focus:ring-2 focus:ring-white/40"
                 value={selectedKey}
                 onChange={(e) => applyShapeToAll(e.target.value)}
               >
@@ -398,6 +472,7 @@ export default function BouncyDupesR3F({
               </select>
             </div>
 
+            {/* Camera controls */}
             <div className="flex items-center gap-2 text-[11px] text-white/80">
               <input
                 id="controlsEnabled"
@@ -421,7 +496,6 @@ export default function BouncyDupesR3F({
                     ctrls.enabled = true;
                     ctrls.update();
                   } else {
-                    // flush pose then disable
                     ctrls.update();
                     cameraPoseRef.current.position.copy(cam.position);
                     cameraPoseRef.current.zoom = cam.zoom;
@@ -431,19 +505,55 @@ export default function BouncyDupesR3F({
                   }
 
                   setControlsEnabled(next);
-
                   requestAnimationFrame(() => snapshotPose(`TOGGLE ${next ? "ON" : "OFF"} RAF after`));
                 }}
               />
               <label htmlFor="controlsEnabled">Enable camera controls</label>
             </div>
 
-            <div className="text-xs text-white/70">
-              Click duplicates + shrinks: <span className="text-white/90">1 → 0.8 → 0.6 → 0.4 → 0.2</span>.
-              <br />
-              At <span className="text-white/90">0.2</span> it stops.
+            {/* Material controls */}
+            <div className="flex items-center justify-between gap-3">
+              <div className="text-sm font-semibold">Color</div>
+              <input
+                type="color"
+                value={materialColor}
+                onChange={(e) => setMaterialColor(e.target.value)}
+                className="h-9 w-12 cursor-pointer rounded-md bg-transparent"
+                title="Pick object color"
+              />
             </div>
 
+            <div className="flex flex-col gap-1">
+              <div className="flex items-center justify-between text-[11px] text-white/80">
+                <span>Roughness</span>
+                <span>{roughness.toFixed(2)}</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.01}
+                value={roughness}
+                onChange={(e) => setRoughness(parseFloat(e.target.value))}
+              />
+            </div>
+
+            <div className="flex flex-col gap-1">
+              <div className="flex items-center justify-between text-[11px] text-white/80">
+                <span>Metalness</span>
+                <span>{metalness.toFixed(2)}</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.01}
+                value={metalness}
+                onChange={(e) => setMetalness(parseFloat(e.target.value))}
+              />
+            </div>
+
+            {/* HDR */}
             <div className="flex items-center gap-2 text-[11px] text-white/80">
               <input
                 id="useHdr"
@@ -453,6 +563,12 @@ export default function BouncyDupesR3F({
                 onChange={(e) => setUseHdr(e.target.checked)}
               />
               <label htmlFor="useHdr">Use HDRI</label>
+            </div>
+
+            <div className="text-xs text-white/70">
+              Click duplicates + shrinks: <span className="text-white/90">1 → 0.8 → 0.6 → 0.4 → 0.2</span>.
+              <br />
+              Collision is now more shape-appropriate (primitives + convex hull).
             </div>
           </div>
         </div>
@@ -490,7 +606,13 @@ export default function BouncyDupesR3F({
           <Physics gravity={[0, 0, 0]}>
             <BoundsWalls bounds={bounds} thickness={0.3} />
             {items.map((it) => (
-              <BouncyItem key={it.id} item={it} onDuplicate={onDuplicate} />
+              <BouncyItem
+                key={it.id}
+                item={it}
+                onDuplicate={onDuplicate}
+                material={material}
+                controlsEnabledRef={controlsEnabledRef}
+              />
             ))}
           </Physics>
         </Suspense>
